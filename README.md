@@ -426,3 +426,7 @@ struct ChatView: View {
 - **Destruction**: State is released when the `TiledView` is destroyed
 
 > **Note**: If an item is removed and later re-added with the same ID, it will retain its previous state. This behavior may change in future versions with configurable lifecycle options.
+
+### Fork implementation notes
+
+This fork independently implements reveal resistance and scroll-geometry callback scheduling in `Sources/MessagingUI/Tiled/RevealRubberBand.swift` and `Sources/MessagingUI/Tiled/ScrollGeometryCallbackScheduler.swift`. No source from the removed helper packages was copied. Geometry callbacks run at the main run loop's `beforeWaiting` activity (order 0); pending snapshots coalesce to the latest value and go to the latest registered handler. Clearing the handler cancels pending delivery. This run-loop phase does not promise ordering before every SwiftUI or Core Animation render. Focused helper tests are in `Tests/MessagingUITests/ScrollHelperTests.swift`; package tests require an iOS-capable build environment because MessagingUI imports UIKit.

@@ -8,7 +8,6 @@
 import DequeModule
 import SwiftUI
 import UIKit
-import WithPrerender
 
 // MARK: - EdgeInsets Helpers
 
@@ -135,6 +134,27 @@ private struct RevealGestureState: ~Copyable {
   mutating func reset() {
     isDirectionDetermined = false
     isActive = false
+  }
+}
+
+/// Collection view that refuses to begin scrolling while a swipe-to-reveal
+/// pan is in progress.
+///
+/// The reveal pan is added to this collection view, so without this override
+/// the scroll pan competes with (and simultaneously recognizes alongside) the
+/// reveal gesture whenever a host app attaches its own edge-reveal gesture via
+/// `simultaneousGesture`, scrolling the transcript while the reveal drags.
+final class TiledCollectionView: UICollectionView {
+
+  /// Whether a swipe-to-reveal pan is currently dragging. Set by `TiledUIView`
+  /// when the reveal direction is determined and cleared when it ends.
+  var isRevealActive = false
+
+  override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+    if gestureRecognizer === panGestureRecognizer, isRevealActive {
+      return false
+    }
+    return super.gestureRecognizerShouldBegin(gestureRecognizer)
   }
 }
 
@@ -342,7 +362,7 @@ final class TiledUIView<
 >: UIView, UICollectionViewDataSource, UICollectionViewDelegate, UIGestureRecognizerDelegate {
 
   private let tiledLayout: TiledCollectionViewLayout = .init()
-  private var collectionView: UICollectionView!
+  var collectionView: UICollectionView!
 
   private var items: Deque<Item> = []
   private var displayedAccessoryState = DisplayedAccessoryState()
@@ -455,12 +475,37 @@ final class TiledUIView<
 
   /// Scroll geometry change callback
   var onTiledScrollGeometryChange: ((TiledScrollGeometry) -> Void)?
+  private let scrollGeometryCallbackScheduler =
+    ScrollGeometryCallbackScheduler<TiledScrollGeometry>()
+
+  func setScrollGeometryChangeHandler(
+    _ handler: ((TiledScrollGeometry) -> Void)?
+  ) {
+    let scheduler = scrollGeometryCallbackScheduler
+    scheduler.handler = handler
+    onTiledScrollGeometryChange = handler == nil
+      ? nil
+      : { [weak scheduler] geometry in
+        scheduler?.schedule(geometry)
+      }
+  }
 
   /// Background tap callback (for dismissing keyboard, etc.)
   var onTapBackground: (() -> Void)?
 
   /// Callback when dragging into bottom safe area (additionalContentInset.bottom region)
   var onDragIntoBottomSafeArea: (() -> Void)?
+
+  /// Whether the host app's external edge-reveal gesture (e.g. a sidebar
+  /// reveal attached via `simultaneousGesture`) is currently dragging.
+  /// When active, the collection view's scroll pan is suppressed so the
+  /// transcript doesn't scroll while the host's gesture drags.
+  var isExternalRevealActive = false {
+    didSet {
+      guard isExternalRevealActive != oldValue else { return }
+      setScrollExclusivity(isExternalRevealActive)
+    }
+  }
 
   /// Dedicated pan gesture for detecting drags into the bottom safe area.
   private var bottomSafeAreaPanGesture: UIPanGestureRecognizer?
@@ -646,7 +691,7 @@ final class TiledUIView<
         self?.displaySectionItemCounts() ?? []
       }
       
-      collectionView = .init(frame: .zero, collectionViewLayout: tiledLayout)
+      collectionView = TiledCollectionView(frame: .zero, collectionViewLayout: tiledLayout)
       collectionView.translatesAutoresizingMaskIntoConstraints = false
       collectionView.selfSizingInvalidation = .enabledIncludingConstraints
       collectionView.backgroundColor = .clear
@@ -1638,6 +1683,21 @@ final class TiledUIView<
 
   // MARK: - Reveal Offset (Swipe-to-Reveal)
 
+  /// Applies scroll exclusivity for an active reveal drag (internal or
+  /// external): suppresses the collection view's scroll pan from starting
+  /// while the drag is in flight and cancels an in-flight scroll pan.
+  private func setScrollExclusivity(_ isActive: Bool) {
+    (collectionView as? TiledCollectionView)?.isRevealActive = isActive
+    guard isActive else { return }
+    let scrollPan = collectionView.panGestureRecognizer
+    if scrollPan.state == .began || scrollPan.state == .changed {
+      // Disabling and re-enabling forces the in-flight pan to transition
+      // to .cancelled, ending its scroll without affecting other gestures.
+      scrollPan.isEnabled = false
+      scrollPan.isEnabled = true
+    }
+  }
+
   /// Handles the dedicated pan gesture for horizontal swipe-to-reveal.
   @objc private func handleRevealPanGesture(_ gesture: UIPanGestureRecognizer) {
     guard revealConfiguration.isEnabled else { return }
@@ -1664,9 +1724,15 @@ final class TiledUIView<
         // Horizontal movement must be greater than vertical movement
         if abs(translation.x) > abs(translation.y) && translation.x < 0 {
           revealGestureState.isActive = true
+          // A host app may reveal a side panel with its own gesture attached via
+          // `simultaneousGesture`, which lets this collection view's scroll pan
+          // run concurrently with the reveal pan. Once the reveal direction is
+          // determined, stop the scroll pan so the transcript stays still.
+          setScrollExclusivity(true)
         } else {
           // This is a vertical scroll or right swipe, ignore for reveal
           revealGestureState.isActive = false
+          (collectionView as? TiledCollectionView)?.isRevealActive = false
           return
         }
       }
@@ -1684,6 +1750,7 @@ final class TiledUIView<
     case .ended, .cancelled:
       snapBackReveal()
       revealGestureState.reset()
+      (collectionView as? TiledCollectionView)?.isRevealActive = false
 
     default:
       break
@@ -2267,6 +2334,7 @@ struct TiledViewRepresentable<
   let onTiledScrollGeometryChange: ((TiledScrollGeometry) -> Void)?
   let onTapBackground: (() -> Void)?
   let onDragIntoBottomSafeArea: (() -> Void)?
+  let isExternalRevealActive: Bool
   let additionalContentInset: EdgeInsets
   let swiftUIWorldSafeAreaInset: EdgeInsets
   let revealConfiguration: RevealConfiguration
@@ -2283,6 +2351,7 @@ struct TiledViewRepresentable<
     onTiledScrollGeometryChange: ((TiledScrollGeometry) -> Void)? = nil,
     onTapBackground: (() -> Void)? = nil,
     onDragIntoBottomSafeArea: (() -> Void)? = nil,
+    isExternalRevealActive: Bool = false,
     additionalContentInset: EdgeInsets = .init(),
     swiftUIWorldSafeAreaInset: EdgeInsets = .init(),
     revealConfiguration: RevealConfiguration = .default,
@@ -2298,6 +2367,7 @@ struct TiledViewRepresentable<
     self.onTiledScrollGeometryChange = onTiledScrollGeometryChange
     self.onTapBackground = onTapBackground
     self.onDragIntoBottomSafeArea = onDragIntoBottomSafeArea
+    self.isExternalRevealActive = isExternalRevealActive
     self.additionalContentInset = additionalContentInset
     self.swiftUIWorldSafeAreaInset = swiftUIWorldSafeAreaInset
     self.revealConfiguration = revealConfiguration
@@ -2328,16 +2398,11 @@ struct TiledViewRepresentable<
 
     uiView.autoScrollsToBottomOnAppend = scrollPosition.autoScrollsToBottomOnAppend
     uiView.scrollsToBottomOnReplace = scrollPosition.scrollsToBottomOnReplace
-    uiView.onTiledScrollGeometryChange = onTiledScrollGeometryChange.map { perform in
-      return { arg in
-        withPrerender {
-          perform(arg)
-        }
-      }
-    }
+    uiView.setScrollGeometryChangeHandler(onTiledScrollGeometryChange)
 
     uiView.onTapBackground = onTapBackground
     uiView.onDragIntoBottomSafeArea = onDragIntoBottomSafeArea
+    uiView.isExternalRevealActive = isExternalRevealActive
     uiView.revealConfiguration = revealConfiguration
 
     // Update loaders, typing indicator, and header content
@@ -2516,6 +2581,7 @@ public struct TiledView<
   var onTiledScrollGeometryChange: ((TiledScrollGeometry) -> Void)?
   var onTapBackground: (() -> Void)?
   var onDragIntoBottomSafeArea: (() -> Void)?
+  var isExternalRevealActive: Bool = false
   var additionalContentInset: EdgeInsets = .init()
   var revealConfiguration: RevealConfiguration = .default
   let prependLoader: Loader<PrependLoadingView>?
@@ -2532,6 +2598,7 @@ public struct TiledView<
     onTiledScrollGeometryChange: ((TiledScrollGeometry) -> Void)?,
     onTapBackground: (() -> Void)?,
     onDragIntoBottomSafeArea: (() -> Void)?,
+    isExternalRevealActive: Bool,
     additionalContentInset: EdgeInsets,
     revealConfiguration: RevealConfiguration,
     prependLoader: Loader<PrependLoadingView>?,
@@ -2546,6 +2613,7 @@ public struct TiledView<
     self.onTiledScrollGeometryChange = onTiledScrollGeometryChange
     self.onTapBackground = onTapBackground
     self.onDragIntoBottomSafeArea = onDragIntoBottomSafeArea
+    self.isExternalRevealActive = isExternalRevealActive
     self.additionalContentInset = additionalContentInset
     self.revealConfiguration = revealConfiguration
     self.prependLoader = prependLoader
@@ -2640,6 +2708,7 @@ extension TiledView where PrependLoadingView == Never {
       onTiledScrollGeometryChange: onTiledScrollGeometryChange,
       onTapBackground: onTapBackground,
       onDragIntoBottomSafeArea: onDragIntoBottomSafeArea,
+      isExternalRevealActive: isExternalRevealActive,
       additionalContentInset: additionalContentInset,
       revealConfiguration: revealConfiguration,
       prependLoader: loader,
@@ -2664,6 +2733,7 @@ extension TiledView where AppendLoadingView == Never {
       onTiledScrollGeometryChange: onTiledScrollGeometryChange,
       onTapBackground: onTapBackground,
       onDragIntoBottomSafeArea: onDragIntoBottomSafeArea,
+      isExternalRevealActive: isExternalRevealActive,
       additionalContentInset: additionalContentInset,
       revealConfiguration: revealConfiguration,
       prependLoader: prependLoader,
@@ -2688,6 +2758,7 @@ extension TiledView where TypingIndicatorContent == Never {
       onTiledScrollGeometryChange: onTiledScrollGeometryChange,
       onTapBackground: onTapBackground,
       onDragIntoBottomSafeArea: onDragIntoBottomSafeArea,
+      isExternalRevealActive: isExternalRevealActive,
       additionalContentInset: additionalContentInset,
       revealConfiguration: revealConfiguration,
       prependLoader: prependLoader,
@@ -2712,6 +2783,7 @@ extension TiledView where HeaderContentView == Never {
       onTiledScrollGeometryChange: onTiledScrollGeometryChange,
       onTapBackground: onTapBackground,
       onDragIntoBottomSafeArea: onDragIntoBottomSafeArea,
+      isExternalRevealActive: isExternalRevealActive,
       additionalContentInset: additionalContentInset,
       revealConfiguration: revealConfiguration,
       prependLoader: prependLoader,
@@ -2736,6 +2808,7 @@ extension TiledView {
         onTiledScrollGeometryChange: onTiledScrollGeometryChange,
         onTapBackground: onTapBackground,
         onDragIntoBottomSafeArea: onDragIntoBottomSafeArea,
+        isExternalRevealActive: isExternalRevealActive,
         additionalContentInset: additionalContentInset,
         swiftUIWorldSafeAreaInset: proxy.safeAreaInsets,
         revealConfiguration: revealConfiguration,
@@ -2749,6 +2822,11 @@ extension TiledView {
     }
   }
 
+  /// Observes changes to the scroll geometry.
+  ///
+  /// Updates are delivered on the main run loop immediately before it waits
+  /// for more input. Multiple updates pending in the same run-loop turn are
+  /// coalesced to the newest geometry snapshot.
   public consuming func onTiledScrollGeometryChange(
     _ action: @escaping (TiledScrollGeometry) -> Void
   ) -> Self {
@@ -2804,6 +2882,25 @@ extension TiledView {
     _ action: @escaping () -> Void
   ) -> Self {
     self.onDragIntoBottomSafeArea = action
+    return self
+  }
+
+  /// Declares whether a host app's external edge-reveal gesture is currently
+  /// dragging (e.g. a sidebar reveal attached via `simultaneousGesture`).
+  ///
+  /// While active, the transcript's scroll pan is suppressed so the content
+  /// doesn't scroll under the host's gesture. This works independently of
+  /// `revealConfiguration` — including `.disabled`.
+  ///
+  /// ```swift
+  /// TiledView(...)
+  ///   .revealConfiguration(.disabled)
+  ///   .externalRevealGesture(isActive: isEdgeRevealDragging)
+  /// ```
+  public consuming func externalRevealGesture(
+    isActive: Bool
+  ) -> Self {
+    self.isExternalRevealActive = isActive
     return self
   }
 
