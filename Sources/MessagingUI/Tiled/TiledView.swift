@@ -8,7 +8,6 @@
 import DequeModule
 import SwiftUI
 import UIKit
-import WithPrerender
 
 // MARK: - EdgeInsets Helpers
 
@@ -476,6 +475,20 @@ final class TiledUIView<
 
   /// Scroll geometry change callback
   var onTiledScrollGeometryChange: ((TiledScrollGeometry) -> Void)?
+  private let scrollGeometryCallbackScheduler =
+    ScrollGeometryCallbackScheduler<TiledScrollGeometry>()
+
+  func setScrollGeometryChangeHandler(
+    _ handler: ((TiledScrollGeometry) -> Void)?
+  ) {
+    let scheduler = scrollGeometryCallbackScheduler
+    scheduler.handler = handler
+    onTiledScrollGeometryChange = handler == nil
+      ? nil
+      : { [weak scheduler] geometry in
+        scheduler?.schedule(geometry)
+      }
+  }
 
   /// Background tap callback (for dismissing keyboard, etc.)
   var onTapBackground: (() -> Void)?
@@ -2385,13 +2398,7 @@ struct TiledViewRepresentable<
 
     uiView.autoScrollsToBottomOnAppend = scrollPosition.autoScrollsToBottomOnAppend
     uiView.scrollsToBottomOnReplace = scrollPosition.scrollsToBottomOnReplace
-    uiView.onTiledScrollGeometryChange = onTiledScrollGeometryChange.map { perform in
-      return { arg in
-        withPrerender {
-          perform(arg)
-        }
-      }
-    }
+    uiView.setScrollGeometryChangeHandler(onTiledScrollGeometryChange)
 
     uiView.onTapBackground = onTapBackground
     uiView.onDragIntoBottomSafeArea = onDragIntoBottomSafeArea
@@ -2815,6 +2822,11 @@ extension TiledView {
     }
   }
 
+  /// Observes changes to the scroll geometry.
+  ///
+  /// Updates are delivered on the main run loop immediately before it waits
+  /// for more input. Multiple updates pending in the same run-loop turn are
+  /// coalesced to the newest geometry snapshot.
   public consuming func onTiledScrollGeometryChange(
     _ action: @escaping (TiledScrollGeometry) -> Void
   ) -> Self {

@@ -5,7 +5,6 @@
 //  Created by Claude on 2025/12/19.
 //
 
-import RubberBanding
 import SwiftUI
 
 // MARK: - CellReveal (Observable shared state)
@@ -36,10 +35,10 @@ public final class CellReveal {
   ///   - bandLength: The rubber band length controlling stretchiness. Default is same as max.
   /// - Returns: Offset with rubber band effect applied when exceeding max
   public func rubberbandedOffset(max: CGFloat, bandLength: CGFloat? = nil) -> CGFloat {
-    rubberBand(
-      value: Double(offset),
-      min: 0,
-      max: Double(max),
+    revealRubberBandedValue(
+      Double(offset),
+      minimum: 0,
+      maximum: Double(max),
       bandLength: Double(bandLength ?? max)
     )
   }
